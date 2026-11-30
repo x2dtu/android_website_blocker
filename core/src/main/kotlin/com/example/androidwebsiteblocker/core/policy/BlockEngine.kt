@@ -34,17 +34,18 @@ data class SoftUsage(
 )
 
 /** "You've used [target] for [used] so far" for one set. */
-data class UsageReminder(val setId: String, val setName: String, val target: Target, val used: Duration)
+data class UsageReminder(val setId: String, val setName: String, val target: Target, val used: Duration, val foreground: Foreground)
 
 /** "[target] has [threshold] of total time left" for one soft block set. */
-data class TimeWarning(val setId: String, val setName: String, val target: Target, val threshold: Duration)
+data class TimeWarning(val setId: String, val setName: String, val target: Target, val threshold: Duration, val foreground: Foreground)
 
 /**
  * Decides whether the foreground app/site is allowed, and does the screen-time accounting.
  *
  * Driven by events from the app layer:
- *  - [onForegroundChanged] whenever the foreground app/site changes (null = screen off / nothing
- *    trackable). Transient system UI (notification shade, recents, keyboard) must NOT be reported.
+ *  - [onForegroundChanged] whenever the foreground app/site or the picture-in-picture window
+ *    changes (null = screen off / nothing trackable). Transient system UI (notification shade,
+ *    recents, keyboard) must NOT be reported.
  *  - [tick] when [nextEvaluationAt] is reached, so limits and window boundaries take effect on time.
  *  - [unlock] when the user presses "continue" on a soft block screen. The unlock delay countdown
  *    is enforced by the UI.
@@ -55,6 +56,9 @@ data class TimeWarning(val setId: String, val setName: String, val target: Targe
  *  - Time is only counted while the target is on screen inside an unlocked open, inside an active,
  *    enabled, non-suspended window. It counts against every soft set that matches the target.
  *  - Leaving and returning within the set's grace time continues the same open.
+ *  - A picture-in-picture window (a video shrunk over the home screen or another app) counts as
+ *    using its app too: its time counts, and shrinking an app into it continues the same open.
+ *    Time counted by both the app and the PiP window (shared limits) is counted once.
  */
 /** Minutes-left marks for [TimeWarning]s. */
 val WARNING_MINUTES = listOf(10, 1)
@@ -73,6 +77,13 @@ class BlockEngine(
     var foreground: Foreground? = null
         private set
 
+    /** The app (and site) playing in a picture-in-picture window, if any. */
+    var pip: Foreground? = null
+        private set
+
+    /** Everything on screen that's being used: the foreground and the PiP window. */
+    private fun visible(): List<Foreground> = listOfNotNull(foreground, pip).distinct()
+
     private var lastAccrualAt: Instant? = null
 
     fun updateSets(newSets: List<BlockSet>, now: Instant): Decision {
@@ -82,15 +93,17 @@ class BlockEngine(
         return evaluate(foreground, now)
     }
 
-    fun onForegroundChanged(newForeground: Foreground?, now: Instant): Decision {
+    fun onForegroundChanged(newForeground: Foreground?, now: Instant, newPip: Foreground? = null): Decision {
         accrue(now)
-        val old = foreground
+        val old = visible()
         foreground = newForeground
+        pip = newPip
+        val new = visible()
         for ((key, u) in _usage.entries.toList()) {
             val session = u.session ?: continue
             val set = setById(key.setId) ?: continue
-            val wasOn = old != null && keyMatches(set, key, old)
-            val isOn = newForeground != null && keyMatches(set, key, newForeground)
+            val wasOn = old.any { keyMatches(set, key, it) }
+            val isOn = new.any { keyMatches(set, key, it) }
             val limits = set.softLimits
             when {
                 wasOn && !isOn -> _usage[key] = u.copy(session = session.copy(leftAt = now))
@@ -178,7 +191,7 @@ class BlockEngine(
             set.schedule.nextChange(now, zone)?.let { candidates += it }
             set.suspendedUntil?.takeIf { it.isAfter(now) }?.let { candidates += it }
         }
-        (evaluate(foreground, now) as? Decision.InSession)?.remaining?.let { candidates += now.plus(it) }
+        for (v in visible()) (evaluate(v, now) as? Decision.InSession)?.remaining?.let { candidates += now.plus(it) }
         upcomingWarnings(now).forEach { candidates += it }
         upcomingReminders(now).forEach { candidates += it }
         return candidates.minOrNull()
@@ -190,10 +203,8 @@ class BlockEngine(
      * urgent is returned (the others are marked as sent).
      */
     fun collectTimeWarnings(now: Instant): List<TimeWarning> {
-        val fg = foreground ?: return emptyList()
-        if (evaluate(fg, now) !is Decision.InSession) return emptyList()
         val due = mutableListOf<TimeWarning>()
-        for (pair in warnablePairs(fg, now)) {
+        for ((fg, pair) in warnable(now)) {
             val u = _usage.getValue(pair.key)
             val total = pair.set.softLimits.totalLimit!!
             val left = total - u.timeUsed
@@ -201,7 +212,7 @@ class BlockEngine(
             if (thresholds.isEmpty() || left <= Duration.ZERO) continue
             _usage[pair.key] = u.copy(warned = u.warned + thresholds)
             val mostUrgent = thresholds.min()
-            due += TimeWarning(pair.set.id, pair.set.name, pair.target, Duration.ofMinutes(mostUrgent.toLong()))
+            due += TimeWarning(pair.set.id, pair.set.name, pair.target, Duration.ofMinutes(mostUrgent.toLong()), fg)
         }
         return due
     }
@@ -211,24 +222,38 @@ class BlockEngine(
      * Each multiple of the interval is reminded once per window.
      */
     fun collectReminders(now: Instant): List<UsageReminder> {
-        val fg = foreground ?: return emptyList()
         val due = mutableListOf<UsageReminder>()
-        for ((pair, interval) in remindablePairs(fg, now)) {
+        for ((fg, pair, interval) in remindable(now)) {
             val u = _usage[pair.key] ?: SoftUsage()
             val reached = (u.timeUsed.toMillis() / interval.toMillis()).toInt()
             if (reached <= u.remindersSent) continue
             _usage[pair.key] = u.copy(remindersSent = reached)
-            due += UsageReminder(pair.set.id, pair.set.name, pair.target, interval.multipliedBy(reached.toLong()))
+            due += UsageReminder(pair.set.id, pair.set.name, pair.target, interval.multipliedBy(reached.toLong()), fg)
         }
         return due
     }
 
     private fun upcomingReminders(now: Instant): List<Instant> {
-        val fg = foreground ?: return emptyList()
-        return remindablePairs(fg, now).map { (pair, interval) ->
+        return remindable(now).map { (_, pair, interval) ->
             val u = _usage[pair.key] ?: SoftUsage()
             now.plus(interval.multipliedBy((u.remindersSent + 1).toLong()) - u.timeUsed)
         }.filter { it.isAfter(now) }
+    }
+
+    /** [remindablePairs] for everything visible, each usage key once, with what it's on. */
+    private fun remindable(now: Instant): List<Triple<Foreground, ActivePair, Duration>> {
+        val seen = mutableSetOf<UsageKey>()
+        return visible().flatMap { fg ->
+            remindablePairs(fg, now).filter { seen.add(it.first.key) }.map { (pair, interval) -> Triple(fg, pair, interval) }
+        }
+    }
+
+    /** [warnablePairs] for everything visible that's in an open, each usage key once. */
+    private fun warnable(now: Instant): List<Pair<Foreground, ActivePair>> {
+        val seen = mutableSetOf<UsageKey>()
+        return visible().filter { evaluate(it, now) is Decision.InSession }.flatMap { fg ->
+            warnablePairs(fg, now).filter { seen.add(it.key) }.map { fg to it }
+        }
     }
 
     /** Pairs on screen that are being counted right now and have reminders, with their interval. */
@@ -250,9 +275,7 @@ class BlockEngine(
 
     /** When each pending warning for what's on screen will be due, assuming it stays on screen. */
     private fun upcomingWarnings(now: Instant): List<Instant> {
-        val fg = foreground ?: return emptyList()
-        if (evaluate(fg, now) !is Decision.InSession) return emptyList()
-        return warnablePairs(fg, now).flatMap { pair ->
+        return warnable(now).flatMap { (_, pair) ->
             val u = _usage.getValue(pair.key)
             val total = pair.set.softLimits.totalLimit!!
             val left = total - u.timeUsed
@@ -296,31 +319,35 @@ class BlockEngine(
         return s
     }
 
-    /** Adds on-screen time since the last event to every open session the foreground is using. */
+    /** Adds on-screen time since the last event to every open session in use (foreground and PiP). */
     private fun accrue(now: Instant) {
         val from = lastAccrualAt
         lastAccrualAt = now
-        val fg = foreground ?: return
         if (from == null || !now.isAfter(from)) return
-        // Only time actually spent in the app counts — not time on a block screen.
-        val decision = evaluate(fg, from)
-        if (decision is Decision.Blocked || decision is Decision.SoftGate) return
         val elapsed = Duration.between(from, now)
-        for (pair in activePairs(fg, from)) {
-            if (pair.set.mode == BlockMode.REMINDER) {
-                val u = _usage[pair.key] ?: SoftUsage()
-                _usage[pair.key] = u.copy(timeUsed = u.timeUsed + elapsed)
-                continue
-            }
-            if (pair.set.mode != BlockMode.SOFT) continue
-            val u = _usage[pair.key] ?: continue
-            val session = liveSession(u, pair.set.softLimits, from) ?: continue
-            _usage[pair.key] = u.copy(
-                timeUsed = u.timeUsed + elapsed,
-                session = session.copy(used = session.used + elapsed),
-                opens = u.opens.dropLast(1) + (u.opens.lastOrNull()?.let { it.copy(used = it.used + elapsed) } ?: OpenRecord(from, elapsed)),
-            )
+        val counted = mutableSetOf<UsageKey>()
+        for (fg in visible()) {
+            // Only time actually spent in the app counts — not time on a block screen.
+            val decision = evaluate(fg, from)
+            if (decision is Decision.Blocked || decision is Decision.SoftGate) continue
+            for (pair in activePairs(fg, from)) if (counted.add(pair.key)) accruePair(pair, from, elapsed)
         }
+    }
+
+    private fun accruePair(pair: ActivePair, from: Instant, elapsed: Duration) {
+        if (pair.set.mode == BlockMode.REMINDER) {
+            val u = _usage[pair.key] ?: SoftUsage()
+            _usage[pair.key] = u.copy(timeUsed = u.timeUsed + elapsed)
+            return
+        }
+        if (pair.set.mode != BlockMode.SOFT) return
+        val u = _usage[pair.key] ?: return
+        val session = liveSession(u, pair.set.softLimits, from) ?: return
+        _usage[pair.key] = u.copy(
+            timeUsed = u.timeUsed + elapsed,
+            session = session.copy(used = session.used + elapsed),
+            opens = u.opens.dropLast(1) + (u.opens.lastOrNull()?.let { it.copy(used = it.used + elapsed) } ?: OpenRecord(from, elapsed)),
+        )
     }
 
     /** Drops usage from past occurrences and deleted sets. */
