@@ -61,8 +61,9 @@ class NightBlockerService : AccessibilityService() {
         // Always hand the new controller the current foreground, even if the monitor already
         // has it (service restarted while the same app stayed on screen).
         val foreground = detector.detect()
-        ForegroundMonitor.report(foreground, System.currentTimeMillis())
-        controller?.onForegroundChanged(foreground)
+        val pip = detector.detectPip()
+        ForegroundMonitor.report(foreground, pip, System.currentTimeMillis())
+        controller?.onForegroundChanged(foreground, pip)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -82,10 +83,17 @@ class NightBlockerService : AccessibilityService() {
         // and closed the block screen. Trust only screen off / lock here; actually leaving
         // (Home, Recents, another app, a call) stops the block screen, which calls refresh()
         // again via onHiddenWhileBlocking once it's no longer covering.
-        if (BlockScreenHost.coversForeground() && detector.screenUsable()) return
+        // A picture-in-picture window is reliably marked as such, so it's still tracked meanwhile.
+        if (BlockScreenHost.coversForeground() && detector.screenUsable()) {
+            val foreground = ForegroundMonitor.current.value
+            val pip = detector.detectPip()
+            if (ForegroundMonitor.report(foreground, pip, System.currentTimeMillis())) controller?.onForegroundChanged(foreground, pip)
+            return
+        }
         val foreground = detector.detect()
-        if (ForegroundMonitor.report(foreground, System.currentTimeMillis())) {
-            controller?.onForegroundChanged(foreground)
+        val pip = detector.detectPip()
+        if (ForegroundMonitor.report(foreground, pip, System.currentTimeMillis())) {
+            controller?.onForegroundChanged(foreground, pip)
         }
     }
 

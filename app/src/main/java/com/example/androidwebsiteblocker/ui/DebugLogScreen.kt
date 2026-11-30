@@ -55,7 +55,8 @@ private fun LogRow(entry: ForegroundLogEntry, endedAtMillis: Long?) {
     val duration = endedAtMillis?.let { formatMillis(it - entry.atMillis) } ?: "now"
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(TIME.format(Date(entry.atMillis)), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-        Text(entry.foreground.label(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
+        val label = entry.foreground.label() + (entry.pip?.let { "\n+ picture-in-picture: ${it.label()}" } ?: "")
+        Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
         Text(duration, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
     }
 }

@@ -5,7 +5,10 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.Browser
+import android.media.AudioManager
 import android.os.Handler
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.os.Looper
 import android.util.Log
 import androidx.core.net.toUri
@@ -47,6 +50,8 @@ class BlockController(private val service: AccessibilityService, private val sto
     private val banner = TimeWarningBanner(service)
 
     private var zone: ZoneId = ZoneId.systemDefault()
+    private var pipBlocked = false
+    private var lastPipExpandAt = -PIP_EXPAND_EVERY_MS
     private var engine = BlockEngine(zone, store.state.value.sets, store.state.value.usage)
 
     fun start() {
@@ -68,16 +73,17 @@ class BlockController(private val service: AccessibilityService, private val sto
 
     fun onConfigurationChanged() = overlay.relayout()
 
-    fun onForegroundChanged(foreground: Foreground?) {
-        handle(engine.onForegroundChanged(foreground, now()))
+    fun onForegroundChanged(foreground: Foreground?, pip: Foreground? = null) {
+        handle(engine.onForegroundChanged(foreground, now(), pip))
     }
 
     /** Time zone change: windows are local time, so rebuild with the new zone. */
     fun onTimeChanged() {
         val foreground = engine.foreground
+        val pip = engine.pip
         zone = ZoneId.systemDefault()
         engine = BlockEngine(zone, store.state.value.sets, engine.usage)
-        engine.onForegroundChanged(foreground, now())
+        engine.onForegroundChanged(foreground, now(), pip)
         tick()
     }
 
@@ -141,21 +147,22 @@ class BlockController(private val service: AccessibilityService, private val sto
 
     private fun handle(decision: Decision) {
         val now = now()
-        engine.foreground?.let { fg ->
-            // Collect both so each is marked as sent; a time warning beats a reminder.
-            val warning = engine.collectTimeWarnings(now).minByOrNull { it.threshold }
-            val reminder = engine.collectReminders(now).maxByOrNull { it.used }
-            fun colorOf(setId: String) = store.state.value.setById(setId)?.colorArgb ?: 0xFF9AAAFF
-            when {
-                warning != null -> {
-                    val minutes = warning.threshold.toMinutes()
-                    val left = if (minutes == 1L) "1 minute left" else "$minutes minutes left"
-                    banner.show(concrete(warning.setId, warning.target, fg), "${label(warning.target, fg)} · $left", warning.setName, colorOf(warning.setId))
-                }
-                reminder != null -> {
-                    val name = if (reminder.target == Target.WholeSet) reminder.setName else label(reminder.target, fg)
-                    banner.show(concrete(reminder.setId, reminder.target, fg), "$name · ${soFar(reminder.used)} so far", reminder.setName, colorOf(reminder.setId))
-                }
+        // Collect both so each is marked as sent; a time warning beats a reminder. Either may be
+        // about the foreground app or a picture-in-picture video.
+        val warning = engine.collectTimeWarnings(now).minByOrNull { it.threshold }
+        val reminder = engine.collectReminders(now).maxByOrNull { it.used }
+        fun colorOf(setId: String) = store.state.value.setById(setId)?.colorArgb ?: 0xFF9AAAFF
+        when {
+            warning != null -> {
+                val fg = warning.foreground
+                val minutes = warning.threshold.toMinutes()
+                val left = if (minutes == 1L) "1 minute left" else "$minutes minutes left"
+                banner.show(concrete(warning.setId, warning.target, fg), "${label(warning.target, fg)} · $left", warning.setName, colorOf(warning.setId))
+            }
+            reminder != null -> {
+                val fg = reminder.foreground
+                val name = if (reminder.target == Target.WholeSet) reminder.setName else label(reminder.target, fg)
+                banner.show(concrete(reminder.setId, reminder.target, fg), "$name · ${soFar(reminder.used)} so far", reminder.setName, colorOf(reminder.setId))
             }
         }
         store.update { if (it.usage == engine.usage) it else it.copy(usage = engine.usage) }
@@ -166,14 +173,54 @@ class BlockController(private val service: AccessibilityService, private val sto
                 if (model == null) overlay.hide() else overlay.show(model)
             }
         }
+        enforcePip(now)
         scheduleNext(now)
+    }
+
+    /**
+     * A picture-in-picture video whose app is blocked (or needs a new open): the block screen
+     * can't cover just that little window, so bring the app back to full screen, where the normal
+     * block screen takes over. If it's still floating after that, pause it — again each recheck,
+     * so pressing play doesn't help.
+     */
+    private fun enforcePip(now: Instant) {
+        val pip = engine.pip
+        val d = pip?.let { engine.evaluate(it, now) }
+        pipBlocked = d is Decision.Blocked || d is Decision.SoftGate
+        if (!pipBlocked || pip == null) return
+        val t = SystemClock.elapsedRealtime()
+        if (t - lastPipExpandAt > PIP_EXPAND_EVERY_MS) {
+            lastPipExpandAt = t
+            Log.i(TAG, "PiP ${pip.packageName} is blocked; bringing it back to full screen")
+            expandApp(pip.packageName)
+        } else if (t - lastPipExpandAt > PIP_PAUSE_AFTER_MS) {
+            Log.i(TAG, "PiP ${pip.packageName} still blocked; pausing playback")
+            pauseMedia()
+        }
+    }
+
+    private fun expandApp(packageName: String) {
+        val intent = service.packageManager.getLaunchIntentForPackage(packageName)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return
+        try {
+            service.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "Couldn't reopen $packageName", e)
+        }
+    }
+
+    private fun pauseMedia() {
+        val audio = service.getSystemService(AudioManager::class.java)
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
     }
 
     private fun scheduleNext(now: Instant) {
         handler.removeCallbacks(tickRunnable)
         val next = listOfNotNull(engine.nextEvaluationAt(now), StateActions.nextPendingAt(store.state.value)).minOrNull()
         // Cap so a missed boundary (e.g. clock change) is caught within a minute.
-        val delayMs = (next?.let { Duration.between(now, it).toMillis() + 50 } ?: MAX_TICK_MS).coerceIn(0, MAX_TICK_MS)
+        // A blocked PiP is rechecked often so it gets paused if it's still floating.
+        val maxMs = if (pipBlocked) PIP_RECHECK_MS else MAX_TICK_MS
+        val delayMs = (next?.let { Duration.between(now, it).toMillis() + 50 } ?: maxMs).coerceIn(0, maxMs)
         handler.postDelayed(tickRunnable, delayMs)
     }
 
@@ -276,6 +323,9 @@ class BlockController(private val service: AccessibilityService, private val sto
 
     companion object {
         private const val MAX_TICK_MS = 60_000L
+        private const val PIP_RECHECK_MS = 2_000L
+        private const val PIP_EXPAND_EVERY_MS = 10_000L
+        private const val PIP_PAUSE_AFTER_MS = 1_500L
         private const val SAFE_TAB_URL = "https://www.google.com/"
 
         fun limitsSummary(set: BlockSet): String = limitsSummary(set.softLimits)

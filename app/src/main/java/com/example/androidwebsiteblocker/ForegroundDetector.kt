@@ -32,16 +32,31 @@ class ForegroundDetector(private val service: AccessibilityService) {
 
     fun detect(): Foreground? {
         if (!screenUsable()) return null
-        val root = activeAppRoot() ?: return null
+        return foregroundOf(activeAppRoot() ?: return null)
+    }
+
+    /**
+     * The app in a picture-in-picture window (a video shrunk over the home screen or another
+     * app), if any. For a browser, the site is the last one seen in it, since the PiP window
+     * has no address bar.
+     */
+    fun detectPip(): Foreground? {
+        if (!screenUsable()) return null
+        val window = service.windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isInPictureInPictureMode }
+        return foregroundOf(window?.root ?: return null)
+    }
+
+    private fun foregroundOf(root: AccessibilityNodeInfo): Foreground? {
         val pkg = root.packageName?.toString() ?: return null
         val host = Browsers.forPackage(pkg)?.let { browserHost(root, it) }
         return Foreground(pkg, host)
     }
 
-    /** Root node of the app window the user is using (not System UI, keyboard, or our overlays). */
+    /** Root node of the app window the user is using (not System UI, keyboard, our overlays, or a PiP window). */
     fun activeAppRoot(): AccessibilityNodeInfo? {
         val appWindows = service.windows.filter {
-            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.title?.toString() != BlockOverlay.OVERLAY_WINDOW_TITLE
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && !it.isInPictureInPictureMode &&
+                it.title?.toString() != BlockOverlay.OVERLAY_WINDOW_TITLE
         }
         val window = appWindows.firstOrNull { it.isFocused }
             ?: appWindows.firstOrNull { it.isActive }

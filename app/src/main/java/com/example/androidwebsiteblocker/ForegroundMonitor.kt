@@ -7,8 +7,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-/** One foreground change. [foreground] null = screen off / locked. */
-data class ForegroundLogEntry(val atMillis: Long, val foreground: Foreground?)
+/** One foreground change. [foreground] null = screen off / locked. [pip]: app in a picture-in-picture window. */
+data class ForegroundLogEntry(val atMillis: Long, val foreground: Foreground?, val pip: Foreground? = null)
 
 /**
  * In-process hub between the accessibility service and the UI: the current foreground and a
@@ -23,6 +23,10 @@ object ForegroundMonitor {
     private val _current = MutableStateFlow<Foreground?>(null)
     val current: StateFlow<Foreground?> = _current.asStateFlow()
 
+    private val _pip = MutableStateFlow<Foreground?>(null)
+    /** App playing in a picture-in-picture window. */
+    val pip: StateFlow<Foreground?> = _pip.asStateFlow()
+
     private val _log = MutableStateFlow<List<ForegroundLogEntry>>(emptyList())
     /** Newest first. */
     val log: StateFlow<List<ForegroundLogEntry>> = _log.asStateFlow()
@@ -32,11 +36,16 @@ object ForegroundMonitor {
     }
 
     /** Returns true if this was a change. */
-    fun report(foreground: Foreground?, nowMillis: Long): Boolean {
-        if (foreground == _current.value && _log.value.isNotEmpty()) return false
+    fun report(foreground: Foreground?, pip: Foreground?, nowMillis: Long): Boolean {
+        if (foreground == _current.value && pip == _pip.value && _log.value.isNotEmpty()) return false
         _current.value = foreground
-        _log.update { (listOf(ForegroundLogEntry(nowMillis, foreground)) + it).take(MAX_LOG) }
-        Log.i(TAG, "Foreground: ${foreground?.packageName ?: "<screen off/locked>"}${foreground?.host?.let { " ($it)" } ?: ""}")
+        _pip.value = pip
+        _log.update { (listOf(ForegroundLogEntry(nowMillis, foreground, pip)) + it).take(MAX_LOG) }
+        Log.i(
+            TAG,
+            "Foreground: ${foreground?.packageName ?: "<screen off/locked>"}${foreground?.host?.let { " ($it)" } ?: ""}" +
+                (pip?.let { " + PiP ${it.packageName}${it.host?.let { h -> " ($h)" } ?: ""}" } ?: ""),
+        )
         return true
     }
 }
