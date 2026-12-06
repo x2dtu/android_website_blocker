@@ -22,14 +22,45 @@ import kotlinx.coroutines.flow.asStateFlow
  * can take long enough to freeze the block screen if done on the main thread. The in-memory
  * state updates immediately; the newest state is always the one written last.
  */
-class StateStore(private val file: File) {
+class StateStore(private val file: File, private val retryDelayMs: Long = RETRY_DELAY_MS) {
     private val atomic = AtomicFile(file)
-    private val _state = MutableStateFlow(load())
+    private val _loadError = MutableStateFlow<String?>(null)
+
+    /**
+     * Set when the saved file exists but couldn't be read (after retries). The state is then
+     * empty in memory only: [update] does nothing, so the good file on disk is never overwritten
+     * with nothing. [reload] tries again.
+     */
+    val loadError: StateFlow<String?> = _loadError.asStateFlow()
+
+    private val _state = MutableStateFlow(loadOrFlagError() ?: AppState())
     val state: StateFlow<AppState> = _state.asStateFlow()
 
-    /** Applies [transform] and persists if anything changed. Returns the new state. */
+    private val _reloads = MutableStateFlow(0)
+
+    /** Increases each time [reload] brings back the saved state, so listeners can start fresh. */
+    val reloads: StateFlow<Int> = _reloads.asStateFlow()
+
+    /** Tries reading the saved file again. Returns true if it's loaded (or there was no error). */
+    @Synchronized
+    fun reload(): Boolean {
+        if (_loadError.value == null) return true
+        val loaded = loadOrFlagError() ?: return false
+        _state.value = loaded
+        _reloads.value++
+        return true
+    }
+
+    /**
+     * Applies [transform] and persists if anything changed. Returns the new state. While
+     * [loadError] is set, does nothing and returns the current (empty) state.
+     */
     @Synchronized
     fun update(transform: (AppState) -> AppState): AppState {
+        if (_loadError.value != null) {
+            Log.w(TAG, "Ignoring a change: saved block sets couldn't be loaded")
+            return _state.value
+        }
         val old = _state.value
         val new = transform(old)
         if (new != old) {
@@ -62,16 +93,49 @@ class StateStore(private val file: File) {
         writer.submit {}.get()
     }
 
-    private fun load(): AppState {
-        if (!file.exists()) return AppState()
-        return try {
-            AppStateCodec.decode(atomic.readFully().decodeToString())
+    /**
+     * The saved state, an empty one if nothing was ever saved, or null if the file is there but
+     * can't be read — then [loadError] is set. Retries first: right after a restart, reading can
+     * fail briefly even though the file is fine.
+     */
+    private fun loadOrFlagError(): AppState? {
+        if (!file.exists()) {
+            _loadError.value = null
+            return AppState()
+        }
+        var error: Exception? = null
+        repeat(LOAD_TRIES) { attempt ->
+            if (attempt > 0 && retryDelayMs > 0) Thread.sleep(retryDelayMs)
+            try {
+                val loaded = AppStateCodec.decode(atomic.readFully().decodeToString())
+                _loadError.value = null
+                return loaded
+            } catch (e: Exception) {
+                error = e
+            }
+        }
+        val e = error!!
+        Log.e(TAG, "Could not read state after $LOAD_TRIES tries; not saving anything until it loads", e)
+        keepCopyOfUnreadableFile()
+        try {
+            File(file.parentFile, ERROR_FILE).writeText("${java.util.Date()}\n${e.stackTraceToString()}")
+        } catch (w: Exception) {
+            Log.w(TAG, "Couldn't write $ERROR_FILE", w)
+        }
+        _loadError.value = e.toString().lineSequence().first()
+        return null
+    }
+
+    /** Copies the unreadable file aside for recovery, unless an identical copy is already there. */
+    private fun keepCopyOfUnreadableFile() {
+        try {
+            val bytes = file.readBytes()
+            val dir = file.parentFile ?: return
+            val existing = dir.listFiles { f -> f.name.startsWith("${file.name}.corrupt-") }.orEmpty()
+            if (existing.any { it.length() == bytes.size.toLong() && it.readBytes().contentEquals(bytes) }) return
+            File(dir, "${file.name}.corrupt-${System.currentTimeMillis()}").writeBytes(bytes)
         } catch (e: Exception) {
-            // Keep the unreadable file for debugging rather than silently overwriting it.
-            val backup = File(file.parentFile, "${file.name}.corrupt-${System.currentTimeMillis()}")
-            file.copyTo(backup, overwrite = true)
-            Log.e(TAG, "Could not read state; backed up to ${backup.name} and starting fresh", e)
-            AppState()
+            Log.w(TAG, "Couldn't copy the unreadable state file", e)
         }
     }
 
@@ -87,6 +151,10 @@ class StateStore(private val file: File) {
     }
 
     companion object {
+        private const val LOAD_TRIES = 3
+        private const val RETRY_DELAY_MS = 200L
+        const val ERROR_FILE = "last-load-error.txt"
+
         @Volatile private var instance: StateStore? = null
 
         fun get(context: Context): StateStore = instance ?: synchronized(this) {
