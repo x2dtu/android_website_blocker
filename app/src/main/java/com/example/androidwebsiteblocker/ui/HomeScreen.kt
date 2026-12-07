@@ -13,6 +13,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -110,6 +112,9 @@ fun SetState.label(mode: BlockMode = BlockMode.HARD) = when (this) {
 fun HomeScreen(
     state: AppState,
     serviceOk: Boolean,
+    /** Set when saved block sets couldn't be read; shows an error card instead of the list. */
+    loadError: String?,
+    onRetryLoad: () -> Unit,
     statusCard: @Composable () -> Unit,
     setupCard: (@Composable () -> Unit)?,
     onOpenSet: (String) -> Unit,
@@ -129,6 +134,7 @@ fun HomeScreen(
                 "Night Blocker",
                 onBack = null,
                 subtitle = when {
+                    loadError != null -> "Your block sets didn't load"
                     state.sets.isEmpty() -> "Block apps and sites when you need to rest."
                     activeCount == 0 -> "Nothing is blocked right now"
                     activeCount == 1 -> "1 block set is on right now"
@@ -138,7 +144,9 @@ fun HomeScreen(
         }
         if (!serviceOk) item { statusCard() }
         if (setupCard != null) item { setupCard() }
-        if (state.sets.isEmpty()) {
+        if (loadError != null) {
+            item { LoadErrorCard(loadError, onRetryLoad) }
+        } else if (state.sets.isEmpty()) {
             item {
                 SectionCard("Get started") {
                     Hint(
@@ -167,7 +175,7 @@ fun HomeScreen(
                 SetCard(set, state.streakOf(set.id).days, statuses.getValue(set.id)) { onOpenSet(set.id) }
             }
         }
-        if (!reordering) item {
+        if (!reordering && loadError == null) item {
             Button(onClick = onCreate, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("+ New block set") }
         }
         item {
@@ -180,6 +188,27 @@ fun HomeScreen(
                 }
                 TextButton(onClick = onOpenLog) { Text("Detection log") }
             }
+        }
+    }
+}
+
+@Composable
+private fun LoadErrorCard(error: String, onRetry: () -> Unit) {
+    Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Couldn't load your block sets", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onErrorContainer)
+            Text(
+                "Nothing was deleted — your saved block sets are still on the phone, but the app couldn't read them. " +
+                    "Until they load, nothing is blocked and no changes are saved, so the saved copy stays safe.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+            Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text("Try again") }
         }
     }
 }

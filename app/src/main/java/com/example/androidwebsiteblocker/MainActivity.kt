@@ -101,6 +101,7 @@ fun isServiceEnabled(context: Context): Boolean {
 private fun AppRoot(store: StateStore, serviceEnabled: Boolean, batteryExempt: Boolean) {
     val context = LocalContext.current
     val state by store.state.collectAsState()
+    val loadError by store.loadError.collectAsState()
     val connected by ForegroundMonitor.serviceConnected.collectAsState()
     var screen by rememberSaveable { mutableStateOf("home") }
     val zone = ZoneId.systemDefault()
@@ -194,6 +195,8 @@ private fun AppRoot(store: StateStore, serviceEnabled: Boolean, batteryExempt: B
 
         else -> HomeScreen(
             state = state,
+            loadError = loadError,
+            onRetryLoad = { if (store.reload()) toast("Block sets loaded") else toast("Still couldn't load them") },
             serviceOk = serviceEnabled && connected,
             statusCard = { ServiceStatusCard(serviceEnabled, connected) },
             setupCard = if (batteryExempt) null else ({ BatteryCard() }),

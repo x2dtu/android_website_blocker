@@ -33,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -59,6 +60,16 @@ class BlockController(private val service: AccessibilityService, private val sto
         scope.launch {
             store.state.map { it.sets }.distinctUntilChanged().collect {
                 if (it != engine.sets) handle(engine.updateSets(it, now()))
+            }
+        }
+        // Saved block sets that couldn't be read at first were loaded after all: start over with
+        // them (including their usage, which the engine would otherwise overwrite).
+        scope.launch {
+            store.reloads.drop(1).collect {
+                val foreground = engine.foreground
+                engine = BlockEngine(zone, store.state.value.sets, store.state.value.usage)
+                engine.onForegroundChanged(foreground, now())
+                tick()
             }
         }
         tick()
